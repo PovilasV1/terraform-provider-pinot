@@ -60,3 +60,13 @@ func TestExtractSchemaName(t *testing.T) {
 		})
 	}
 }
+
+// TestPinotSchema_validateConfig: a schema_name that doesn't match schemaName
+// fails at plan.
+func TestPinotSchema_validateConfig(t *testing.T) {
+	testPlanFails(t, `
+resource "pinot_schema" "s" {
+  schema_name = "orders"
+  schema      = jsonencode({ schemaName = "other" })
+}`, "Schema Name Mismatch")
+}
