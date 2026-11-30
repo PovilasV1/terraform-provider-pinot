@@ -12,6 +12,9 @@ import (
 
 var version = "dev"
 
+// Docs in docs/ are generated from the schema and examples/: run `make generate`.
+//go:generate go run github.com/hashicorp/terraform-plugin-docs/cmd/tfplugindocs generate --provider-name terraform-provider-pinot
+
 func main() {
 	var debug bool
 	flag.BoolVar(&debug, "debug", false, "set to true to run the provider with support for debuggers")

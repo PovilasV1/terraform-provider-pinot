@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
 )
 
 const defaultTruncateLen = 256
@@ -72,6 +74,140 @@ func TestAccPinotTable_realtime(t *testing.T) {
 				),
 			},
 		},
+	})
+}
+
+// TestAccPinotTable_kafkaPasswordWO: Pinot gets the JAAS config built from
+// kafka_password_wo, rotating it via the version pushes the new password, and
+// state holds neither the password nor sasl_jaas_config.
+func TestAccPinotTable_kafkaPasswordWO(t *testing.T) {
+	if os.Getenv("PINOT_TEST_REALTIME") == "" {
+		t.Skip("set PINOT_TEST_REALTIME=1 to run realtime acceptance test (requires Kafka)")
+	}
+
+	rName := acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	pwd1 := "kafka1-" + acctest.RandStringFromCharSet(8, acctest.CharSetAlphaNum)
+	pwd2 := "kafka2-" + acctest.RandStringFromCharSet(8, acctest.CharSetAlphaNum)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		TerraformVersionChecks:   []tfversion.TerraformVersionCheck{tfversion.SkipBelow(tfversion.Version1_11_0)},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckPinotTableDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccPinotTableConfig_kafkaWO(rName, pwd1, 1),
+				Check:  testAccCheckKafkaPasswordWO(rName, pwd1),
+			},
+			{
+				Config: testAccPinotTableConfig_kafkaWO(rName, pwd2, 2),
+				Check:  testAccCheckKafkaPasswordWO(rName, pwd2),
+			},
+		},
+	})
+}
+
+func testAccCheckKafkaPasswordWO(name, password string) resource.TestCheckFunc {
+	return resource.ComposeTestCheckFunc(
+		resource.TestCheckNoResourceAttr("pinot_table.test", "kafka_password_wo"),
+		resource.TestCheckNoResourceAttr("pinot_table.test", "sasl_jaas_config"),
+		resource.TestCheckResourceAttrWith("pinot_table.test", "table_config", func(v string) error {
+			if strings.Contains(v, password) {
+				return fmt.Errorf("table_config in state contains the Kafka password")
+			}
+			return nil
+		}),
+		func(*terraform.State) error {
+			_, body, err := pinotGetTableRaw(name + "_REALTIME")
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(body, "sasl.jaas.config") || !strings.Contains(body, password) {
+				return fmt.Errorf("Pinot table config lacks the JAAS config with the current password: %s", truncate(body))
+			}
+			return nil
+		},
+	)
+}
+
+func testAccPinotTableConfig_kafkaWO(name, password string, version int) string {
+	return fmt.Sprintf(pinotProviderBlock+`
+resource "pinot_schema" "test" {
+  schema_name = "%[1]s"
+  schema = jsonencode({
+    schemaName          = "%[1]s"
+    dimensionFieldSpecs = [{ name = "userId", dataType = "STRING" }]
+    dateTimeFieldSpecs  = [{ name = "timestamp", dataType = "LONG", format = "1:MILLISECONDS:EPOCH", granularity = "1:MILLISECONDS" }]
+  })
+}
+
+resource "pinot_table" "test" {
+  table_name                = "%[1]s"
+  table_type                = "REALTIME"
+  kafka_username            = "pinot"
+  kafka_password_wo         = %[2]q
+  kafka_password_wo_version = %[3]d
+  depends_on                = [pinot_schema.test]
+
+  table_config = jsonencode({
+    tableName = "%[1]s_REALTIME"
+    tableType = "REALTIME"
+    segmentsConfig = {
+      timeColumnName       = "timestamp"
+      replication          = "1"
+      replicasPerPartition = "1"
+    }
+    tenants          = { broker = "DefaultTenant", server = "DefaultTenant" }
+    tableIndexConfig = { loadMode = "MMAP" }
+    ingestionConfig = {
+      streamIngestionConfig = {
+        streamConfigMaps = [{
+          "streamType"                      = "kafka"
+          "stream.kafka.topic.name"         = "test-topic"
+          "stream.kafka.decoder.class.name" = "org.apache.pinot.plugin.stream.kafka.KafkaJSONMessageDecoder"
+          "stream.kafka.broker.list"        = "kafka:9092"
+        }]
+      }
+    }
+    metadata = { customConfigs = {} }
+  })
+}
+`, name, password, version)
+}
+
+// TestPinotTable_validateConfig: table name/type mismatches with table_config
+// fail at plan, before anything reaches Pinot.
+func TestPinotTable_validateConfig(t *testing.T) {
+	tests := []struct {
+		name        string
+		tableConfig string
+		wantErr     string
+	}{
+		{name: "table name", tableConfig: `{ tableName = "other_OFFLINE", tableType = "OFFLINE" }`, wantErr: "Table Name Mismatch"},
+		{name: "table type", tableConfig: `{ tableName = "orders_OFFLINE", tableType = "REALTIME" }`, wantErr: "Table Type Mismatch"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testPlanFails(t, `
+resource "pinot_table" "t" {
+  table_name   = "orders"
+  table_type   = "OFFLINE"
+  table_config = jsonencode(`+tc.tableConfig+`)
+}`, tc.wantErr)
+		})
+	}
+}
+
+// testPlanFails asserts that planning config fails with an error matching wantErr.
+func testPlanFails(t *testing.T, config, wantErr string) {
+	t.Helper()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      pinotProviderBlock + config,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(wantErr),
+		}},
 	})
 }
 
@@ -349,7 +485,7 @@ resource "pinot_table" "test" {
         "stream.kafka.consumer.type"           = "simple"
         "stream.kafka.topic.name"              = "test-topic"
         "stream.kafka.decoder.class.name"      = "org.apache.pinot.plugin.stream.kafka.KafkaJSONMessageDecoder"
-        "stream.kafka.broker.list"             = "localhost:9092"
+        "stream.kafka.broker.list"             = "kafka:9092"
         "realtime.segment.flush.threshold.rows" = "10000"
       }
     }

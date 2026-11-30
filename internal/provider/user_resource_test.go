@@ -13,7 +13,10 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
+	"terraform-provider-pinot/internal/client"
 )
 
 func TestAccPinotUser_basic(t *testing.T) {
@@ -130,6 +133,175 @@ func TestAccPinotUser_brokerTableAccess(t *testing.T) {
 			},
 		},
 	})
+}
+
+// TestAccPinotUser_passwordWO rotates a password through password_wo: after
+// each apply the user logs in with the current password only, and state never
+// holds it. Needs a controller with ZK basic auth (PINOT_USERNAME/PASSWORD).
+func TestAccPinotUser_passwordWO(t *testing.T) {
+	rName := strings.ToLower(acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum))
+	pwd1 := "P@ss1-" + acctest.RandStringFromCharSet(6, acctest.CharSetAlphaNum)
+	pwd2 := "P@ss2-" + acctest.RandStringFromCharSet(6, acctest.CharSetAlphaNum)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		TerraformVersionChecks:   []tfversion.TerraformVersionCheck{tfversion.SkipBelow(tfversion.Version1_11_0)},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckPinotUserDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccPinotUserConfig_wo(rName, pwd1, 1),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckControllerLogin(rName, pwd1, true),
+					resource.TestCheckNoResourceAttr("pinot_user.test", "password_wo"),
+					resource.TestCheckNoResourceAttr("pinot_user.test", "password"),
+				),
+			},
+			{
+				Config: testAccPinotUserConfig_wo(rName, pwd2, 2),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckControllerLogin(rName, pwd2, true),
+					testAccCheckStoredPasswordIsBcrypt(t, rName, "CONTROLLER"),
+					testAccCheckControllerLogin(rName, pwd1, false),
+					resource.TestCheckNoResourceAttr("pinot_user.test", "password_wo"),
+					resource.TestCheckResourceAttr("pinot_user.test", "password_wo_version", "2"),
+				),
+			},
+		},
+	})
+}
+
+// TestAccPinotUser_passwordRotation rotates through the legacy password
+// attribute: Pinot must store a bcrypt hash, not the plaintext, so the user
+// can still log in.
+func TestAccPinotUser_passwordRotation(t *testing.T) {
+	rName := strings.ToLower(acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum))
+	pwd1 := "P@ss1-" + acctest.RandStringFromCharSet(6, acctest.CharSetAlphaNum)
+	pwd2 := "P@ss2-" + acctest.RandStringFromCharSet(6, acctest.CharSetAlphaNum)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckPinotUserDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccPinotUserConfig_basic(rName, pwd1),
+				Check:  testAccCheckControllerLogin(rName, pwd1, true),
+			},
+			{
+				Config: testAccPinotUserConfig_basic(rName, pwd2),
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckControllerLogin(rName, pwd2, true),
+					testAccCheckStoredPasswordIsBcrypt(t, rName, "CONTROLLER"),
+					testAccCheckControllerLogin(rName, pwd1, false),
+				),
+			},
+		},
+	})
+}
+
+// TestAccPinotUser_deletedOutOfBand: Pinot answers 200 {"<u>_<C>": null} for a
+// missing user. Read must drop it from state so the next plan re-creates it.
+func TestAccPinotUser_deletedOutOfBand(t *testing.T) {
+	rName := strings.ToLower(acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum))
+	pwd := "P@ssw0rd-" + acctest.RandStringFromCharSet(6, acctest.CharSetAlphaNum)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testAccPreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckPinotUserDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccPinotUserConfig_basic(rName, pwd),
+				Check:  testAccCheckPinotUserExists("pinot_user.test"),
+			},
+			{
+				PreConfig: func() {
+					if err := testAccClient(t).DeleteUserWithComponent(t.Context(), rName, "CONTROLLER"); err != nil {
+						t.Fatalf("deleting user out of band: %v", err)
+					}
+				},
+				Config: testAccPinotUserConfig_basic(rName, pwd),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("pinot_user.test", plancheck.ResourceActionCreate),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					testAccCheckPinotUserExists("pinot_user.test"),
+					testAccCheckControllerLogin(rName, pwd, true),
+				),
+			},
+		},
+	})
+}
+
+func testAccPinotUserConfig_wo(name, password string, version int) string {
+	return fmt.Sprintf(pinotProviderBlockUser+`
+resource "pinot_user" "test" {
+  username            = %q
+  password_wo         = %q
+  password_wo_version = %d
+  component           = "CONTROLLER"
+  role                = "USER"
+  permissions         = ["READ"]
+  tables              = ["ALL"]
+}
+`, name, password, version)
+}
+
+// testAccClient builds a Pinot client from the same env the provider reads.
+func testAccClient(t *testing.T) *client.PinotClient {
+	t.Helper()
+	c, err := client.NewPinotClientWithToken(os.Getenv("PINOT_CONTROLLER_URL"),
+		os.Getenv("PINOT_USERNAME"), os.Getenv("PINOT_PASSWORD"), os.Getenv("PINOT_TOKEN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// testAccCheckControllerLogin asserts whether username/password can call the
+// controller. It polls briefly: the controller's user cache follows ZooKeeper.
+func testAccCheckControllerLogin(username, password string, wantOK bool) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		u := strings.TrimRight(os.Getenv("PINOT_CONTROLLER_URL"), "/") + "/tables"
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			req, err := http.NewRequest(http.MethodGet, u, nil)
+			if err != nil {
+				return err
+			}
+			req.SetBasicAuth(username, password)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			if (resp.StatusCode == http.StatusOK) == wantOK {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("login as %q: got status %d, want success=%t", username, resp.StatusCode, wantOK)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+}
+
+// testAccCheckStoredPasswordIsBcrypt asserts Pinot stored a bcrypt hash, not
+// the plaintext the provider sent.
+func testAccCheckStoredPasswordIsBcrypt(t *testing.T, username, component string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		u, err := testAccClient(t).GetUser(t.Context(), username, component)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(u.Password, "$2a$") {
+			return fmt.Errorf("stored password for %s is not a bcrypt hash", username)
+		}
+		return nil
+	}
 }
 
 // Common provider block; provider pulls its settings from env (Configure()).

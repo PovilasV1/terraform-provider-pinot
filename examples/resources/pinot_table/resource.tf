@@ -69,8 +69,12 @@ resource "pinot_table" "events_realtime_sasl" {
   table_config = file("tables/events_realtime_sasl_REALTIME.json")
   table_type   = "REALTIME"
 
-  kafka_username  = "username"
-  kafka_password  = "password"
+  kafka_username = "username"
+
+  # Write-only (Terraform 1.11+): never stored in state. Bump the version to
+  # apply a new password.
+  kafka_password_wo         = var.kafka_password
+  kafka_password_wo_version = 1
 }
 
 # OFFLINE table example

@@ -68,6 +68,10 @@ resource "pinot_schema" "events" {
 - `schema` (String) JSON configuration of the Pinot schema
 - `schema_name` (String) Name of the Pinot schema
 
+### Optional
+
+- `force_update` (Boolean) When `true`, the provider sends `?force=true` on schema updates so the Pinot controller accepts backward-incompatible changes such as converting a column from single-valued to multi-valued. Defaults to `false`. Note: existing segments retain old metadata until reloaded — running a segment reload (or, for realtime tables, a force-commit) is typically required for the change to take effect on stored data.
+
 ### Read-Only
 
 - `id` (String) Schema identifier

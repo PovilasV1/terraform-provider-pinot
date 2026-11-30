@@ -19,6 +19,7 @@ import (
 
 var _ resource.Resource = &SchemaResource{}
 var _ resource.ResourceWithImportState = &SchemaResource{}
+var _ resource.ResourceWithValidateConfig = &SchemaResource{}
 
 type SchemaResource struct {
 	client *client.PinotClient
@@ -119,6 +120,34 @@ func (r *SchemaResource) Configure(ctx context.Context, req resource.ConfigureRe
 	r.client = client
 }
 
+// ValidateConfig checks that schema_name matches the JSON's schemaName, so a
+// mismatch fails at plan rather than at apply. Unknown values are skipped.
+func (r *SchemaResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data SchemaResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() || data.SchemaName.IsUnknown() || data.Schema.IsUnknown() || data.Schema.IsNull() {
+		return
+	}
+
+	var pinotSchema PinotSchemaConfig
+	if data.Schema.Unmarshal(&pinotSchema).HasError() {
+		return // invalid JSON is reported by the attribute's own type validation
+	}
+	jsonSchemaName, err := extractSchemaName(pinotSchema)
+	if err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("schema"), "Invalid Schema Configuration", err.Error())
+		return
+	}
+	if data.SchemaName.ValueString() != jsonSchemaName {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("schema_name"),
+			"Schema Name Mismatch",
+			fmt.Sprintf("The schema_name attribute (%s) must match the schemaName in the JSON configuration (%s)",
+				data.SchemaName.ValueString(), jsonSchemaName),
+		)
+	}
+}
+
 func (r *SchemaResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data SchemaResourceModel
 
@@ -134,20 +163,6 @@ func (r *SchemaResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	jsonSchemaName, err := extractSchemaName(pinotSchema)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid Schema Configuration", err.Error())
-		return
-	}
-	if data.SchemaName.ValueString() != jsonSchemaName {
-		resp.Diagnostics.AddError(
-			"Schema Name Mismatch",
-			fmt.Sprintf("The schema_name attribute (%s) must match the schemaName in the JSON configuration (%s)",
-				data.SchemaName.ValueString(), jsonSchemaName),
-		)
-		return
-	}
-
 	if err := r.client.CreateSchema(ctx, pinotSchema); err != nil {
 		resp.Diagnostics.AddError(
 			"Error Creating Pinot Schema",
@@ -156,7 +171,7 @@ func (r *SchemaResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	data.ID = types.StringValue(jsonSchemaName)
+	data.ID = data.SchemaName
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -220,21 +235,7 @@ func (r *SchemaResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
-	jsonSchemaName, err := extractSchemaName(pinotSchema)
-	if err != nil {
-		resp.Diagnostics.AddError("Invalid Schema Configuration", err.Error())
-		return
-	}
-	if data.SchemaName.ValueString() != jsonSchemaName {
-		resp.Diagnostics.AddError(
-			"Schema Name Mismatch",
-			fmt.Sprintf("The schema_name attribute (%s) must match the schemaName in the JSON configuration (%s)",
-				data.SchemaName.ValueString(), jsonSchemaName),
-		)
-		return
-	}
-
-	if err := r.client.UpdateSchema(ctx, jsonSchemaName, pinotSchema, data.ForceUpdate.ValueBool()); err != nil {
+	if err := r.client.UpdateSchema(ctx, data.SchemaName.ValueString(), pinotSchema, data.ForceUpdate.ValueBool()); err != nil {
 		resp.Diagnostics.AddError(
 			"Error Updating Pinot Schema",
 			"Could not update schema, unexpected error: "+err.Error(),

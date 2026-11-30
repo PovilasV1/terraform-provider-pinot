@@ -8,32 +8,38 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"terraform-provider-pinot/internal/client"
 )
 
 var _ resource.Resource = &TableResource{}
 var _ resource.ResourceWithImportState = &TableResource{}
+var _ resource.ResourceWithValidateConfig = &TableResource{}
 
 type TableResource struct {
 	client *client.PinotClient
 }
 
 type TableResourceModel struct {
-	ID             types.String         `tfsdk:"id"`
-	TableName      types.String         `tfsdk:"table_name"`
-	TableType      types.String         `tfsdk:"table_type"`
-	TableConfig    jsontypes.Normalized `tfsdk:"table_config"`
-	KafkaUsername  types.String         `tfsdk:"kafka_username"`
-	KafkaPassword  types.String         `tfsdk:"kafka_password"`
-	SaslJaasConfig types.String         `tfsdk:"sasl_jaas_config"`
+	ID                     types.String         `tfsdk:"id"`
+	TableName              types.String         `tfsdk:"table_name"`
+	TableType              types.String         `tfsdk:"table_type"`
+	TableConfig            jsontypes.Normalized `tfsdk:"table_config"`
+	KafkaUsername          types.String         `tfsdk:"kafka_username"`
+	KafkaPassword          types.String         `tfsdk:"kafka_password"`
+	KafkaPasswordWO        types.String         `tfsdk:"kafka_password_wo"`
+	KafkaPasswordWOVersion types.Int64          `tfsdk:"kafka_password_wo_version"`
+	SaslJaasConfig         types.String         `tfsdk:"sasl_jaas_config"`
 }
 
 // Treat table config as a passthrough JSON object so we don't drop fields.
@@ -90,12 +96,30 @@ func (r *TableResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 			"kafka_password": schema.StringAttribute{
 				Optional:            true,
 				Sensitive:           true,
-				MarkdownDescription: "Optional Kafka password to inject into ingestionConfig.streamIngestionConfig.streamConfigMaps.sasl.jaas.config. Treated as sensitive.",
+				MarkdownDescription: "Optional Kafka password to inject into ingestionConfig.streamIngestionConfig.streamConfigMaps.sasl.jaas.config. Stored in Terraform state; prefer `kafka_password_wo`.",
+				DeprecationMessage:  "Use kafka_password_wo and kafka_password_wo_version (Terraform 1.11+) so the password is not stored in state.",
+			},
+			"kafka_password_wo": schema.StringAttribute{
+				Optional:            true,
+				Sensitive:           true,
+				WriteOnly:           true,
+				MarkdownDescription: "Write-only Kafka password, never stored in state (Terraform 1.11+). Injected into sasl.jaas.config on every create and update; bump `kafka_password_wo_version` to push a new value.",
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.MatchRoot("kafka_password")),
+					stringvalidator.AlsoRequires(path.MatchRoot("kafka_password_wo_version")),
+				},
+			},
+			"kafka_password_wo_version": schema.Int64Attribute{
+				Optional:            true,
+				MarkdownDescription: "Change this value to apply a new `kafka_password_wo`.",
+				Validators: []validator.Int64{
+					int64validator.AlsoRequires(path.MatchRoot("kafka_password_wo")),
+				},
 			},
 			"sasl_jaas_config": schema.StringAttribute{
 				Computed:            true,
 				Sensitive:           true,
-				MarkdownDescription: "Computed sensitive value containing the injected sasl.jaas.config when kafka_username and kafka_password are provided.",
+				MarkdownDescription: "Computed sensitive value containing the injected sasl.jaas.config when kafka_username and kafka_password are provided. Null when `kafka_password_wo` is used.",
 				PlanModifiers: []planmodifier.String{
 					SaslJaasConfigPlanModifier(),
 				},
@@ -121,6 +145,38 @@ func (r *TableResource) Configure(ctx context.Context, req resource.ConfigureReq
 	r.client = client
 }
 
+// ValidateConfig checks that table_config's tableName and tableType match
+// table_name/table_type, so a mismatch fails at plan rather than at apply.
+// Unknown values are skipped.
+func (r *TableResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data TableResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() || data.TableName.IsUnknown() || data.TableType.IsUnknown() ||
+		data.TableConfig.IsUnknown() || data.TableConfig.IsNull() {
+		return
+	}
+
+	var tableConfig TableConfig
+	if data.TableConfig.Unmarshal(&tableConfig).HasError() {
+		return // invalid JSON is reported by the attribute's own type validation
+	}
+	fullTableName := joinTableID(data.TableName.ValueString(), data.TableType.ValueString())
+	if tn, _ := tableConfig["tableName"].(string); tn != fullTableName {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("table_config"),
+			"Table Name Mismatch",
+			fmt.Sprintf("The table configuration tableName must be %s", fullTableName),
+		)
+	}
+	if tt, _ := tableConfig["tableType"].(string); !strings.EqualFold(tt, data.TableType.ValueString()) {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("table_config"),
+			"Table Type Mismatch",
+			fmt.Sprintf("The table configuration tableType must be %s", strings.ToUpper(data.TableType.ValueString())),
+		)
+	}
+}
+
 func (r *TableResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data TableResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
@@ -128,40 +184,12 @@ func (r *TableResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
-	// Do NOT decode into a struct — keep all fields.
-	var tableConfig TableConfig
-	diags := data.TableConfig.Unmarshal(&tableConfig)
+	tableConfig, diags := tableConfigToSend(ctx, req.Config, &data)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
 	fullTableName := joinTableID(data.TableName.ValueString(), data.TableType.ValueString())
-
-	// Validate tableName and tableType in the provided JSON.
-	if tn, _ := tableConfig["tableName"].(string); tn != fullTableName {
-		resp.Diagnostics.AddError(
-			"Table Name Mismatch",
-			fmt.Sprintf("The table configuration name must be %s", fullTableName),
-		)
-		return
-	}
-	if tt, _ := tableConfig["tableType"].(string); !strings.EqualFold(tt, data.TableType.ValueString()) {
-		resp.Diagnostics.AddError(
-			"Table Type Mismatch",
-			fmt.Sprintf("The table configuration type must be %s", strings.ToUpper(data.TableType.ValueString())),
-		)
-		return
-	}
-
-	saslValue, err := buildSaslIfProvided(&data)
-	if err != nil {
-		resp.Diagnostics.AddError("Kafka Credentials Incomplete", err.Error())
-		return
-	}
-	if saslValue != "" {
-		injectKafkaSasl(&tableConfig, saslValue)
-	}
 
 	// Create table via API (passthrough JSON).
 	if err := r.client.CreateTable(ctx, tableConfig); err != nil {
@@ -172,25 +200,8 @@ func (r *TableResource) Create(ctx context.Context, req resource.CreateRequest, 
 		return
 	}
 
-	// For state: remove any sasl.jaas.config from the table_config JSON (we store it in a top-level sensitive attr instead).
-	cleanForState := removeSaslJaasFromTableConfig(tableConfig)
-	configJSON, err := json.Marshal(cleanForState)
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Error Marshaling Table Config",
-			"Could not marshal table configuration to JSON for state: "+err.Error(),
-		)
-		return
-	}
-	data.TableConfig = jsontypes.NewNormalizedValue(string(configJSON))
-
-	// Set ID and computed sensitive attribute if we built saslValue.
+	resp.Diagnostics.Append(setTableConfigState(&data, tableConfig)...)
 	data.ID = types.StringValue(fullTableName)
-	if saslValue != "" {
-		data.SaslJaasConfig = types.StringValue(saslValue)
-	} else {
-		data.SaslJaasConfig = types.StringNull()
-	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -239,7 +250,8 @@ func (r *TableResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	data.TableConfig = jsontypes.NewNormalizedValue(string(configJSON))
 
 	// sasl_jaas_config is a Computed sensitive attribute set during Create/Update
-	// from kafka_username + kafka_password. Pinot does not return secrets, so we
+	// from kafka_username + kafka_password (null with kafka_password_wo). Pinot
+	// does not return secrets, so we
 	// preserve whatever's already in state rather than clobbering it to null —
 	// otherwise every apply would show a synthetic "+ sasl_jaas_config" diff.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -252,39 +264,12 @@ func (r *TableResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 
-	// Keep all fields from user JSON.
-	var tableConfig TableConfig
-	diags := data.TableConfig.Unmarshal(&tableConfig)
+	tableConfig, diags := tableConfigToSend(ctx, req.Config, &data)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	// Optional sanity validation.
 	fullTableName := joinTableID(data.TableName.ValueString(), data.TableType.ValueString())
-	if tn, _ := tableConfig["tableName"].(string); tn != "" && tn != fullTableName {
-		resp.Diagnostics.AddError(
-			"Table Name Mismatch",
-			fmt.Sprintf("The table configuration name must be %s", fullTableName),
-		)
-		return
-	}
-	if tt, _ := tableConfig["tableType"].(string); tt != "" && !strings.EqualFold(tt, data.TableType.ValueString()) {
-		resp.Diagnostics.AddError(
-			"Table Type Mismatch",
-			fmt.Sprintf("The table configuration type must be %s", strings.ToUpper(data.TableType.ValueString())),
-		)
-		return
-	}
-
-	saslValue, err := buildSaslIfProvided(&data)
-	if err != nil {
-		resp.Diagnostics.AddError("Kafka Credentials Incomplete", err.Error())
-		return
-	}
-	if saslValue != "" {
-		injectKafkaSasl(&tableConfig, saslValue)
-	}
 
 	// Update via API (passthrough JSON).
 	if err := r.client.UpdateTable(ctx, fullTableName, tableConfig); err != nil {
@@ -299,29 +284,11 @@ func (r *TableResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	if err := r.client.ReloadTable(ctx, data.TableName.ValueString(), data.TableType.ValueString()); err != nil {
 		resp.Diagnostics.AddWarning(
 			"Pinot Segment Reload Failed",
-			fmt.Sprintf("Updated table %s but segment reload failed: %v", joinTableID(data.TableName.ValueString(), data.TableType.ValueString()), err),
+			fmt.Sprintf("Updated table %s but segment reload failed: %v", fullTableName, err),
 		)
 	}
 
-	// For state: remove any sasl.jaas.config from the table_config JSON (we store it in a top-level sensitive attr instead).
-	cleanForState := removeSaslJaasFromTableConfig(tableConfig)
-	configJSON, err := json.Marshal(cleanForState)
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Error Marshaling Table Config",
-			"Could not marshal table configuration to JSON for state: "+err.Error(),
-		)
-		return
-	}
-	data.TableConfig = jsontypes.NewNormalizedValue(string(configJSON))
-
-	// Update computed sensitive attribute if we have a value.
-	if saslValue != "" {
-		data.SaslJaasConfig = types.StringValue(saslValue)
-	} else {
-		// Set to null to avoid retaining stale sensitive value when credentials are not provided.
-		data.SaslJaasConfig = types.StringNull()
-	}
+	resp.Diagnostics.Append(setTableConfigState(&data, tableConfig)...)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -531,20 +498,64 @@ func removeSaslJaasFromTableConfig(input TableConfig) TableConfig {
 }
 
 func buildSaslIfProvided(data *TableResourceModel) (string, error) {
-	if data.KafkaUsername.IsNull() && data.KafkaPassword.IsNull() {
+	password := data.KafkaPassword
+	if password.IsNull() {
+		password = data.KafkaPasswordWO
+	}
+	if data.KafkaUsername.IsNull() && password.IsNull() {
 		return "", nil
 	}
 
-	if data.KafkaUsername.IsNull() || data.KafkaPassword.IsNull() {
-		return "", fmt.Errorf("both kafka_username and kafka_password must be provided together")
+	if data.KafkaUsername.IsNull() || password.IsNull() {
+		return "", fmt.Errorf("kafka_username and kafka_password (or kafka_password_wo) must be provided together")
 	}
 
 	username := data.KafkaUsername.ValueString()
-	password := data.KafkaPassword.ValueString()
-
-	if strings.TrimSpace(username) == "" || strings.TrimSpace(password) == "" {
-		return "", fmt.Errorf("both kafka_username and kafka_password must be non-empty")
+	if strings.TrimSpace(username) == "" || strings.TrimSpace(password.ValueString()) == "" {
+		return "", fmt.Errorf("kafka_username and kafka_password (or kafka_password_wo) must be non-empty")
 	}
 
-	return buildSaslJaas(username, password), nil
+	return buildSaslJaas(username, password.ValueString()), nil
+}
+
+// tableConfigToSend decodes table_config (as a passthrough map, keeping every
+// field) and injects the sasl.jaas.config built from kafka_username and
+// kafka_password or kafka_password_wo. The write-only password is read from
+// config, which Terraform sends on every apply. It also sets sasl_jaas_config,
+// which stays null for the write-only password so it never reaches state.
+func tableConfigToSend(ctx context.Context, config tfsdk.Config, data *TableResourceModel) (TableConfig, diag.Diagnostics) {
+	var tableConfig TableConfig
+	diags := data.TableConfig.Unmarshal(&tableConfig)
+	diags.Append(config.GetAttribute(ctx, path.Root("kafka_password_wo"), &data.KafkaPasswordWO)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+
+	sasl, err := buildSaslIfProvided(data)
+	if err != nil {
+		diags.AddError("Kafka Credentials Incomplete", err.Error())
+		return nil, diags
+	}
+	data.SaslJaasConfig = types.StringNull()
+	if sasl != "" {
+		injectKafkaSasl(&tableConfig, sasl)
+		if data.KafkaPasswordWO.IsNull() {
+			data.SaslJaasConfig = types.StringValue(sasl)
+		}
+	}
+	return tableConfig, diags
+}
+
+// setTableConfigState stores the sent table config as table_config, without
+// sasl.jaas.config (that lives in sasl_jaas_config, if anywhere).
+func setTableConfigState(data *TableResourceModel, tableConfig TableConfig) diag.Diagnostics {
+	var diags diag.Diagnostics
+	configJSON, err := json.Marshal(removeSaslJaasFromTableConfig(tableConfig))
+	if err != nil {
+		diags.AddError("Error Marshaling Table Config",
+			"Could not marshal table configuration to JSON for state: "+err.Error())
+		return diags
+	}
+	data.TableConfig = jsontypes.NewNormalizedValue(string(configJSON))
+	return diags
 }

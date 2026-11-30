@@ -143,6 +143,9 @@ func (c *PinotClient) UpdateSchema(ctx context.Context, schemaName string, schem
 
 func (c *PinotClient) DeleteSchema(ctx context.Context, schemaName string) error {
 	_, err := c.doRequest(ctx, "DELETE", fmt.Sprintf("%s/schemas/%s", c.controllerURL, url.PathEscape(schemaName)), nil)
+	if IsNotFound(err) {
+		return nil
+	}
 	return err
 }
 
@@ -224,51 +227,97 @@ func (c *PinotClient) ReloadTable(ctx context.Context, logicalName, tableType st
 
 // User operations.
 
-// CreateUser accepts any struct/map body.
-func (c *PinotClient) CreateUser(ctx context.Context, user interface{}) error {
+// PinotUser is a user as the controller's /users API reads and writes it.
+type PinotUser struct {
+	Username    string   `json:"username"`
+	Password    string   `json:"password,omitempty"`
+	Component   string   `json:"component"`
+	Role        string   `json:"role"`
+	Tables      []string `json:"tables,omitempty"`
+	Permissions []string `json:"permissions,omitempty"`
+}
+
+// userURL is /users/{username} with the component query; both parameter
+// names are sent for compatibility across controller versions.
+func (c *PinotClient) userURL(username, component string, v url.Values) string {
+	if v == nil {
+		v = url.Values{}
+	}
+	v.Set("component", strings.ToUpper(component))
+	v.Set("componentType", strings.ToUpper(component))
+	return fmt.Sprintf("%s/users/%s?%s", c.controllerURL, url.PathEscape(username), v.Encode())
+}
+
+func (c *PinotClient) CreateUser(ctx context.Context, user PinotUser) error {
 	_, err := c.doRequest(ctx, "POST", fmt.Sprintf("%s/users", c.controllerURL), user)
 	return err
 }
 
-// GetUser requires component in query; returns either a wrapper map keyed by usernameWithComponent,
-// or a plain user object (server-dependent). We always return a map[string]interface{} of the top-level JSON.
-func (c *PinotClient) GetUser(ctx context.Context, username, component string) (map[string]interface{}, error) {
-	v := url.Values{}
-	// send both for compatibility across controller versions
-	v.Set("component", strings.ToUpper(component))
-	v.Set("componentType", strings.ToUpper(component))
-	endpoint := fmt.Sprintf("%s/users/%s?%s", c.controllerURL, url.PathEscape(username), v.Encode())
-
-	resp, err := c.doRequest(ctx, "GET", endpoint, nil)
+// GetUser reads a user. Pinot answers either with the plain user object or
+// with a wrapper keyed "<username>_<COMPONENT>"; a missing user comes back as
+// 200 with a null wrapper entry, which is returned as a 404 APIError.
+func (c *PinotClient) GetUser(ctx context.Context, username, component string) (*PinotUser, error) {
+	resp, err := c.doRequest(ctx, "GET", c.userURL(username, component, nil), nil)
 	if err != nil {
 		return nil, err
 	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(resp, &m); err != nil {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(resp, &top); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal user JSON: %w", err)
 	}
-	return m, nil
+
+	key := username + "_" + strings.ToUpper(component)
+	raw, ok := top[key]
+	if _, plain := top["username"]; plain {
+		raw, ok = resp, true
+	} else if !ok && len(top) == 1 {
+		for _, v := range top {
+			raw, ok = v, true
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("unexpected user response; neither plain object nor wrapper with key %q", key)
+	}
+	if string(raw) == "null" {
+		return nil, &APIError{Status: http.StatusNotFound, Body: fmt.Sprintf("user %q not found", key)}
+	}
+
+	var u PinotUser
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal user JSON: %w", err)
+	}
+	return &u, nil
 }
 
-func (c *PinotClient) UpdateUser(ctx context.Context, username, component string, user interface{}) error {
-	if username == "" {
+// UpdateUser PUTs u, which replaces the whole user, password included. Pinot
+// stores a PUT password verbatim unless passwordChanged=true, when it
+// bcrypt-hashes it, and checks logins with bcrypt. So a non-empty newPassword
+// is sent with passwordChanged=true; otherwise the current hash is read back
+// and re-sent unchanged, because omitting it would wipe the credential.
+func (c *PinotClient) UpdateUser(ctx context.Context, u PinotUser, newPassword string) error {
+	if u.Username == "" {
 		return fmt.Errorf("username is required")
 	}
-	if component == "" {
+	if u.Component == "" {
 		return fmt.Errorf("component is required")
 	}
 
 	v := url.Values{}
-	v.Set("component", strings.ToUpper(component))
-	v.Set("componentType", strings.ToUpper(component))
+	if newPassword != "" {
+		u.Password = newPassword
+		v.Set("passwordChanged", "true")
+	} else {
+		current, err := c.GetUser(ctx, u.Username, u.Component)
+		if err != nil {
+			return fmt.Errorf("could not read the current password hash to preserve it: %w", err)
+		}
+		if current.Password == "" {
+			return fmt.Errorf("pinot returned no password hash for user %q; it cannot be updated without a new password", u.Username)
+		}
+		u.Password = current.Password
+	}
 
-	endpoint := fmt.Sprintf("%s/users/%s?%s",
-		c.controllerURL,
-		url.PathEscape(username),
-		v.Encode(),
-	)
-
-	_, err := c.doRequest(ctx, "PUT", endpoint, user)
+	_, err := c.doRequest(ctx, "PUT", c.userURL(u.Username, u.Component, v), u)
 	return err
 }
 
@@ -279,14 +328,9 @@ func (c *PinotClient) DeleteUserWithComponent(ctx context.Context, username, com
 	if component == "" {
 		return fmt.Errorf("component is required")
 	}
-	v := url.Values{}
-	v.Set("component", strings.ToUpper(component))
-	v.Set("componentType", strings.ToUpper(component))
-	endpoint := fmt.Sprintf("%s/users/%s?%s",
-		c.controllerURL,
-		url.PathEscape(username),
-		v.Encode(),
-	)
-	_, err := c.doRequest(ctx, "DELETE", endpoint, nil)
+	_, err := c.doRequest(ctx, "DELETE", c.userURL(username, component, nil), nil)
+	if IsNotFound(err) {
+		return nil
+	}
 	return err
 }
