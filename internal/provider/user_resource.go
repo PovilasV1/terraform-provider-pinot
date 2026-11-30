@@ -3,10 +3,10 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -27,22 +27,15 @@ type UserResource struct {
 }
 
 type UserResourceModel struct {
-	ID          types.String `tfsdk:"id"`
-	Username    types.String `tfsdk:"username"`
-	Password    types.String `tfsdk:"password"`
-	Component   types.String `tfsdk:"component"`
-	Role        types.String `tfsdk:"role"`
-	Tables      types.List   `tfsdk:"tables"`      // []string
-	Permissions types.List   `tfsdk:"permissions"` // []string
-}
-
-type PinotUser struct {
-	Username    string   `json:"username"`
-	Password    string   `json:"password,omitempty"`
-	Component   string   `json:"component"`
-	Role        string   `json:"role"`
-	Tables      []string `json:"tables,omitempty"`
-	Permissions []string `json:"permissions,omitempty"`
+	ID                types.String `tfsdk:"id"`
+	Username          types.String `tfsdk:"username"`
+	Password          types.String `tfsdk:"password"`
+	PasswordWO        types.String `tfsdk:"password_wo"`
+	PasswordWOVersion types.Int64  `tfsdk:"password_wo_version"`
+	Component         types.String `tfsdk:"component"`
+	Role              types.String `tfsdk:"role"`
+	Tables            types.List   `tfsdk:"tables"`      // []string
+	Permissions       types.List   `tfsdk:"permissions"` // []string
 }
 
 func NewUserResource() resource.Resource { return &UserResource{} }
@@ -71,11 +64,25 @@ func (r *UserResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			},
 			"password": rschema.StringAttribute{
 				Optional:            true,
-				Computed:            true,
 				Sensitive:           true,
-				MarkdownDescription: "Password (not returned by API). Omit on update to keep existing.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
+				MarkdownDescription: "Password, stored in Terraform state. Prefer `password_wo`. Omit on update to keep the existing password.",
+				DeprecationMessage:  "Use password_wo and password_wo_version (Terraform 1.11+) so the password is not stored in state.",
+			},
+			"password_wo": rschema.StringAttribute{
+				Optional:            true,
+				Sensitive:           true,
+				WriteOnly:           true,
+				MarkdownDescription: "Write-only password, never stored in state (Terraform 1.11+). Changes are applied only when `password_wo_version` changes.",
+				Validators: []validator.String{
+					stringvalidator.ConflictsWith(path.MatchRoot("password")),
+					stringvalidator.AlsoRequires(path.MatchRoot("password_wo_version")),
+				},
+			},
+			"password_wo_version": rschema.Int64Attribute{
+				Optional:            true,
+				MarkdownDescription: "Change this value to apply a new `password_wo`.",
+				Validators: []validator.Int64{
+					int64validator.AlsoRequires(path.MatchRoot("password_wo")),
 				},
 			},
 			"component": rschema.StringAttribute{
@@ -131,8 +138,13 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 
-	if data.Password.IsNull() || data.Password.ValueString() == "" {
-		resp.Diagnostics.AddError("Missing password", "Creating a Pinot user requires a non-empty `password`.")
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("password_wo"), &data.PasswordWO)...)
+	password := data.Password
+	if password.IsNull() {
+		password = data.PasswordWO
+	}
+	if password.ValueString() == "" {
+		resp.Diagnostics.AddError("Missing password", "Creating a Pinot user requires a non-empty `password` or `password_wo`.")
 		return
 	}
 
@@ -142,9 +154,9 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 
-	payload := PinotUser{
+	payload := client.PinotUser{
 		Username:    data.Username.ValueString(),
-		Password:    data.Password.ValueString(),
+		Password:    password.ValueString(),
 		Component:   data.Component.ValueString(),
 		Role:        data.Role.ValueString(),
 		Tables:      tables,
@@ -156,31 +168,11 @@ func (r *UserResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 
-	data.ID = types.StringValue(userID(payload.Username, payload.Component))
-
-	if u, err := r.fetchUser(ctx, payload.Username, payload.Component); err == nil {
-		data.Username = types.StringValue(u.Username)
-		data.Component = types.StringValue(u.Component)
-		data.Role = types.StringValue(u.Role)
-
-		tablesV, d1 := types.ListValueFrom(ctx, types.StringType, u.Tables)
-		permsV, d2 := types.ListValueFrom(ctx, types.StringType, u.Permissions)
-		resp.Diagnostics.Append(d1...)
-		resp.Diagnostics.Append(d2...)
-		data.Tables = tablesV
-		data.Permissions = permsV
-	} else {
-		data.Username = types.StringValue(payload.Username)
-		data.Component = types.StringValue(payload.Component)
-		data.Role = types.StringValue(payload.Role)
-		tv, d1 := types.ListValueFrom(ctx, types.StringType, tables)
-		pv, d2 := types.ListValueFrom(ctx, types.StringType, perms)
-		resp.Diagnostics.Append(d1...)
-		resp.Diagnostics.Append(d2...)
-		data.Tables = tv
-		data.Permissions = pv
+	u, err := r.client.GetUser(ctx, payload.Username, payload.Component)
+	if err != nil {
+		u = &payload // created, but not readable back yet
 	}
-
+	resp.Diagnostics.Append(setUserModel(ctx, &data, u)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -191,7 +183,7 @@ func (r *UserResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 
-	u, err := r.fetchUser(ctx, data.Username.ValueString(), data.Component.ValueString())
+	u, err := r.client.GetUser(ctx, data.Username.ValueString(), data.Component.ValueString())
 	if err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
@@ -202,18 +194,7 @@ func (r *UserResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 
-	data.ID = types.StringValue(userID(u.Username, u.Component))
-	data.Username = types.StringValue(u.Username)
-	data.Component = types.StringValue(u.Component)
-	data.Role = types.StringValue(u.Role)
-
-	tablesV, d1 := types.ListValueFrom(ctx, types.StringType, u.Tables)
-	permsV, d2 := types.ListValueFrom(ctx, types.StringType, u.Permissions)
-	resp.Diagnostics.Append(d1...)
-	resp.Diagnostics.Append(d2...)
-	data.Tables = tablesV
-	data.Permissions = permsV
-
+	resp.Diagnostics.Append(setUserModel(ctx, &data, u)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -236,44 +217,25 @@ func (r *UserResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 
-	payload := PinotUser{
+	payload := client.PinotUser{
 		Username:    plan.Username.ValueString(),
 		Component:   plan.Component.ValueString(),
 		Role:        plan.Role.ValueString(),
 		Tables:      tables,
 		Permissions: perms,
 	}
-	// Pinot's ZkBasicAuthAccessControl requires a BCrypt hash in the PUT body.
-	// Sending a plaintext value causes it to silently ignore field changes (tables,
-	// permissions); omitting it entirely clears the password and breaks auth (401).
-	//
-	// Strategy:
-	//   - Password explicitly changed in config (plan != state): send the new
-	//     plaintext — Pinot will hash it on the way in.
-	//   - Password unchanged: fetch the current BCrypt hash via GET and re-send
-	//     it so the PUT is accepted without altering the credential.
-	//     Fail hard if the hash cannot be retrieved — silently omitting the
-	//     password would wipe the credential on the server.
-	if !plan.Password.Equal(state.Password) && !plan.Password.IsNull() && plan.Password.ValueString() != "" {
-		payload.Password = plan.Password.ValueString()
-	} else {
-		current, err := r.fetchUser(ctx, plan.Username.ValueString(), plan.Component.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError("Error Updating Pinot User",
-				fmt.Sprintf("could not fetch current password hash to preserve credentials: %v", err))
-			return
-		}
-		if current.Password == "" {
-			resp.Diagnostics.AddError("Error Updating Pinot User",
-				"Pinot did not return a password hash for the existing user; "+
-					"cannot safely update without risking credential loss — "+
-					"set an explicit `password` in your configuration to proceed")
-			return
-		}
-		payload.Password = current.Password
+	// A new password is the legacy `password` changing or a bumped
+	// `password_wo_version`; with none, UpdateUser keeps the current one.
+	newPassword := ""
+	if !plan.Password.Equal(state.Password) {
+		newPassword = plan.Password.ValueString()
+	}
+	if !plan.PasswordWOVersion.Equal(state.PasswordWOVersion) {
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("password_wo"), &plan.PasswordWO)...)
+		newPassword = plan.PasswordWO.ValueString()
 	}
 
-	if err := r.client.UpdateUser(ctx, payload.Username, payload.Component, payload); err != nil {
+	if err := r.client.UpdateUser(ctx, payload, newPassword); err != nil {
 		resp.Diagnostics.AddError("Error Updating Pinot User", err.Error())
 		return
 	}
@@ -348,51 +310,17 @@ func toStringSlice(ctx context.Context, diags *diag.Diagnostics, l types.List) [
 	return out
 }
 
-func (r *UserResource) fetchUser(ctx context.Context, username, component string) (*PinotUser, error) {
-	top, err := r.client.GetUser(ctx, username, component)
-	if err != nil {
-		return nil, err
-	}
-
-	if _, ok := top["username"]; ok {
-		b, err := json.Marshal(top)
-		if err != nil {
-			return nil, err
-		}
-		var u PinotUser
-		if err := json.Unmarshal(b, &u); err != nil {
-			return nil, err
-		}
-		return &u, nil
-	}
-
-	key := fmt.Sprintf("%s_%s", username, component)
-	if raw, ok := top[key]; ok {
-		b, err := json.Marshal(raw)
-		if err != nil {
-			return nil, err
-		}
-		var u PinotUser
-		if err := json.Unmarshal(b, &u); err != nil {
-			return nil, err
-		}
-		return &u, nil
-	}
-
-	// Case 3: Fallback — if wrapper has a single entry, take its value.
-	if len(top) == 1 {
-		for _, v := range top {
-			b, err := json.Marshal(v)
-			if err != nil {
-				return nil, err
-			}
-			var u PinotUser
-			if err := json.Unmarshal(b, &u); err != nil {
-				return nil, err
-			}
-			return &u, nil
-		}
-	}
-
-	return nil, fmt.Errorf("unexpected user response; neither plain object nor wrapper with key %q", key)
+// setUserModel copies what Pinot returns for a user into the model.
+func setUserModel(ctx context.Context, data *UserResourceModel, u *client.PinotUser) diag.Diagnostics {
+	var diags diag.Diagnostics
+	data.ID = types.StringValue(userID(u.Username, u.Component))
+	data.Username = types.StringValue(u.Username)
+	data.Component = types.StringValue(u.Component)
+	data.Role = types.StringValue(u.Role)
+	var d diag.Diagnostics
+	data.Tables, d = types.ListValueFrom(ctx, types.StringType, u.Tables)
+	diags.Append(d...)
+	data.Permissions, d = types.ListValueFrom(ctx, types.StringType, u.Permissions)
+	diags.Append(d...)
+	return diags
 }
