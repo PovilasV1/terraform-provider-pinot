@@ -84,8 +84,12 @@ resource "pinot_table" "events_realtime_sasl" {
   table_config = file("tables/events_realtime_sasl_REALTIME.json")
   table_type   = "REALTIME"
 
-  kafka_username  = "username"
-  kafka_password  = "password"
+  kafka_username = "username"
+
+  # Write-only (Terraform 1.11+): never stored in state. Bump the version to
+  # apply a new password.
+  kafka_password_wo         = var.kafka_password
+  kafka_password_wo_version = 1
 }
 
 # OFFLINE table example
@@ -142,10 +146,14 @@ resource "pinot_table" "events_offline" {
 
 ### Optional
 
-- `kafka_password` (String, Sensitive) Optional Kafka password to inject into ingestionConfig.streamIngestionConfig.streamConfigMaps.sasl.jaas.config. Treated as sensitive.
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `kafka_password` (String, Sensitive, Deprecated) Optional Kafka password to inject into ingestionConfig.streamIngestionConfig.streamConfigMaps.sasl.jaas.config. Stored in Terraform state; prefer `kafka_password_wo`.
+- `kafka_password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only Kafka password, never stored in state (Terraform 1.11+). Injected into sasl.jaas.config on every create and update; bump `kafka_password_wo_version` to push a new value.
+- `kafka_password_wo_version` (Number) Change this value to apply a new `kafka_password_wo`.
 - `kafka_username` (String) Optional Kafka username to inject into ingestionConfig.streamIngestionConfig.streamConfigMaps.sasl.jaas.config.
 
 ### Read-Only
 
 - `id` (String) Table identifier `<logical>_<TYPE>` (e.g., `user_events_OFFLINE`).
-- `sasl_jaas_config` (String, Sensitive) Computed sensitive value containing the injected sasl.jaas.config when kafka_username and kafka_password are provided.
+- `sasl_jaas_config` (String, Sensitive) Computed sensitive value containing the injected sasl.jaas.config when kafka_username and kafka_password are provided. Null when `kafka_password_wo` is used.

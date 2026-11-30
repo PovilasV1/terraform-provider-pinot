@@ -19,7 +19,11 @@ resource "pinot_user" "user_broker" {
   component   = "BROKER"
   role        = "USER"
   permissions = ["READ"]
-  password    = "password"
+
+  # Write-only (Terraform 1.11+): never stored in state. Bump the version to
+  # apply a new password.
+  password_wo         = var.user_broker_password
+  password_wo_version = 1
 }
 ```
 
@@ -35,9 +39,13 @@ resource "pinot_user" "user_broker" {
 
 ### Optional
 
-- `password` (String, Sensitive) Password (not returned by API). Omit on update to keep existing.
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `password` (String, Sensitive, Deprecated) Password, stored in Terraform state. Prefer `password_wo`. Omit on update to keep the existing password.
+- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only password, never stored in state (Terraform 1.11+). Changes are applied only when `password_wo_version` changes.
+- `password_wo_version` (Number) Change this value to apply a new `password_wo`.
 - `tables` (List of String) Tables this user applies to (e.g. `ALL`, `DUAL`, ...).
 
 ### Read-Only
 
-- `id` (String) Resource identifier (same as `username`).
+- `id` (String) Resource identifier in the form `username|component`. Pinot users are uniquely keyed by both.
